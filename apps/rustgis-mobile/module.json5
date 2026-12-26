@@ -1,0 +1,64 @@
+{
+  // HarmonyOS 应用清单（Stage 模型，Schema 已对照 DevEco Studio 26.0.1 / API 26 的 entry 模板核实：
+  // action 为 `ohos.want.action.home`，entry 模块的 ets/资源/原生库由 build-hap.sh 组织进 hvigor 工程）。
+  // 权限对照 AndroidManifest.xml：INTERNET、ACCESS_FINE_LOCATION/ACCESS_COARSE_LOCATION（定位与后台定位）、
+  // FOREGROUND_SERVICE_LOCATION（后台连续任务 KEEP_BACKGROUND_RUNNING）、CAMERA。
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "description": "$string:module_desc",
+    "mainElement": "RustGisAbility",
+    "deviceTypes": ["phone", "tablet", "2in1"],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "abilities": [
+      {
+        "name": "RustGisAbility",
+        "srcEntry": "./ets/entryability/RustGisAbility.ets",
+        "description": "$string:RustGisAbility_desc",
+        "icon": "$media:icon",
+        "label": "$string:RustGIS",
+        "startWindowIcon": "$media:startIcon",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        // HarmonyOS PC (2in1) opens apps in a free window; allow fullscreen/split/floating and
+        // keep the desktop ribbon usable when the user resizes it down (the desktop app's own
+        // minimum is 900 x 560).
+        "supportWindowMode": ["fullscreen", "split", "floating"],
+        "minWindowWidth": 900,
+        "minWindowHeight": 560,
+        "skills": [
+          {
+            "entities": ["entity.system.home"],
+            "actions": ["ohos.want.action.home"]
+          }
+        ]
+      }
+    ],
+    "requestPermissions": [
+      { "name": "ohos.permission.INTERNET" },
+      { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" },
+      {
+        "name": "ohos.permission.LOCATION",
+        "reason": "$string:location_reason",
+        "usedScene": { "abilities": ["RustGisAbility"], "when": "inuse" }
+      },
+      {
+        "name": "ohos.permission.APPROXIMATELY_LOCATION",
+        "reason": "$string:location_reason",
+        "usedScene": { "abilities": ["RustGisAbility"], "when": "inuse" }
+      },
+      {
+        "name": "ohos.permission.LOCATION_IN_BACKGROUND",
+        "reason": "$string:location_background_reason",
+        "usedScene": { "abilities": ["RustGisAbility"], "when": "always" }
+      },
+      {
+        "name": "ohos.permission.CAMERA",
+        "reason": "$string:camera_reason",
+        "usedScene": { "abilities": ["RustGisAbility"], "when": "inuse" }
+      }
+    ]
+  }
+}

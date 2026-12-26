@@ -1,0 +1,1160 @@
+//! LiDAR point clouds: LAS 1.0–1.4 (point formats 0–10) and LAZ (COPC included), read as a
+//! point layer with each point's elevation, intensity, classification, return number and colour.
+//! Oversized clouds are sampled only for display; whole reads are refused.
+
+use std::io::{Read, Seek, SeekFrom};
+
+use crate::raster::Crs;
+use crate::{DataError, Dataset, Feature, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
+use rustgis_geom::{Coord, Extent};
+
+/// Most points read whole; larger files are sampled only for display.
+pub const MAX_POINTS: usize = if cfg!(target_arch = "wasm32") { 500_000 } else { 2_000_000 };
+
+/// Most points decompressed from a LAZ file (each is read to reach the next sampled one).
+const MAX_DECOMPRESSED: u64 = if cfg!(target_arch = "wasm32") { 40_000_000 } else { 400_000_000 };
+
+/// The smallest record of each point format.
+const RECORD_LEN: [u16; 11] = [20, 28, 26, 34, 57, 63, 30, 36, 38, 59, 67];
+
+/// Variable length records read for the coordinate system (and LAZ's), and the most bytes one
+/// may take.
+const MAX_VLRS: u32 = 1000;
+const MAX_VLR_BYTES: u64 = 1 << 20;
+
+/// The extensions read.
+pub fn is_lidar_name(name: &str) -> bool {
+    // Compared in place: a name can be as long as a hostile file makes it.
+    let tail = name.len().checked_sub(4).and_then(|at| name.as_bytes().get(at..));
+    tail.is_some_and(|t| t.eq_ignore_ascii_case(b".las") || t.eq_ignore_ascii_case(b".laz"))
+}
+
+/// Whether a point format's records hold colours.
+pub(crate) fn has_colour(format: u8) -> bool {
+    matches!(format, 2 | 3 | 5 | 7 | 8 | 10)
+}
+
+/// Whether bytes start a LAS or LAZ file.
+pub fn looks_like_las(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"LASF")
+}
+
+/// What a LAS header says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Header {
+    pub version: (u8, u8),
+    pub format: u8,
+    pub compressed: bool,
+    pub record_len: u16,
+    pub header_size: u16,
+    pub point_offset: u32,
+    pub count: u64,
+    pub scale: [f64; 3],
+    pub offset: [f64; 3],
+    /// min x, min y, min z, max x, max y, max z.
+    pub bounds: [f64; 6],
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    b.get(at..at + 2).and_then(|s| s.try_into().ok()).map(u16::from_le_bytes)
+}
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes)
+}
+fn i32_at(b: &[u8], at: usize) -> Option<i32> {
+    b.get(at..at + 4).and_then(|s| s.try_into().ok()).map(i32::from_le_bytes)
+}
+fn u64_at(b: &[u8], at: usize) -> Option<u64> {
+    b.get(at..at + 8).and_then(|s| s.try_into().ok()).map(u64::from_le_bytes)
+}
+fn f64_at(b: &[u8], at: usize) -> Option<f64> {
+    b.get(at..at + 8).and_then(|s| s.try_into().ok()).map(f64::from_le_bytes)
+}
+
+fn bad(what: &str) -> DataError {
+    DataError::Format(format!("not a readable LAS file ({what})"))
+}
+
+/// Reads the header (the first 375 bytes at most).
+pub fn header(b: &[u8]) -> Result<Header> {
+    if !looks_like_las(b) {
+        return Err(bad("no LASF signature"));
+    }
+    let version = (*b.get(24).ok_or_else(|| bad("version"))?, *b.get(25).ok_or_else(|| bad("version"))?);
+    if version.0 != 1 || version.1 > 4 {
+        return Err(DataError::Unsupported(format!("LAS {}.{}", version.0, version.1)));
+    }
+    let header_size = u16_at(b, 94).ok_or_else(|| bad("header size"))?;
+    let point_offset = u32_at(b, 96).ok_or_else(|| bad("point offset"))?;
+    let raw_format = *b.get(104).ok_or_else(|| bad("point format"))?;
+    // LAZ marks its formats with the top bits.
+    let compressed = raw_format & 0xC0 != 0;
+    let format = raw_format & 0x3F;
+    let min_len = *RECORD_LEN.get(usize::from(format)).ok_or_else(|| DataError::Unsupported(format!("LAS point format {format}")))?;
+    let record_len = u16_at(b, 105).ok_or_else(|| bad("record length"))?;
+    if record_len < min_len {
+        return Err(bad("records shorter than their format"));
+    }
+    let legacy = u64::from(u32_at(b, 107).ok_or_else(|| bad("point count"))?);
+    let count = if version.1 >= 4 && header_size >= 375 { u64_at(b, 247).filter(|n| *n > 0).unwrap_or(legacy) } else { legacy };
+    let f = |at| f64_at(b, at).filter(|x| x.is_finite()).ok_or_else(|| bad("scale, offset or bounds"));
+    let scale = [f(131)?, f(139)?, f(147)?];
+    if scale.contains(&0.0) {
+        return Err(bad("a zero scale"));
+    }
+    let offset = [f(155)?, f(163)?, f(171)?];
+    // max x, min x, max y, min y, max z, min z.
+    let bounds = [f(187)?, f(203)?, f(219)?, f(179)?, f(195)?, f(211)?];
+    if u32::from(header_size) > point_offset || header_size < 227 {
+        return Err(bad("header size"));
+    }
+    Ok(Header { version, format, compressed, record_len, header_size, point_offset, count, scale, offset, bounds })
+}
+
+/// A variable length record: its user id, record id and data.
+struct Vlr {
+    user: String,
+    record: u16,
+    data: Vec<u8>,
+}
+
+fn read_vlrs<R: Read + Seek>(r: &mut R, at: u64, n: u32, extended: bool, end: Option<u64>) -> Result<Vec<Vlr>> {
+    let mut out = Vec::new();
+    let mut pos = at;
+    let head = if extended { 60 } else { 54 };
+    for _ in 0..n.min(MAX_VLRS) {
+        let mut h = vec![0u8; head];
+        r.seek(SeekFrom::Start(pos))?;
+        if r.read_exact(&mut h).is_err() {
+            break;
+        }
+        let user = String::from_utf8_lossy(h.get(2..18).unwrap_or(&[])).trim_end_matches('\0').to_string();
+        let record = u16_at(&h, 18).unwrap_or(0);
+        let len = if extended { u64_at(&h, 20).unwrap_or(0) } else { u64::from(u16_at(&h, 20).unwrap_or(0)) };
+        let data_at = pos + head as u64;
+        if end.is_some_and(|e| data_at.saturating_add(len) > e) {
+            break;
+        }
+        // Only the records RustGIS reads are kept, and only when small.
+        // A WKT record is 2112 whoever wrote it (libLAS wrote its own user id).
+        let wanted = record == 2112 || (user == "LASF_Projection" && record == 34735) || (user == "laszip encoded" && record == 22204);
+        if wanted && len <= MAX_VLR_BYTES {
+            let mut data = vec![0u8; len as usize];
+            r.read_exact(&mut data)?;
+            out.push(Vlr { user, record, data });
+        }
+        pos = data_at.saturating_add(len);
+    }
+    Ok(out)
+}
+
+/// The coordinate system the records say, with what its WKT's reading says
+/// ([`crate::raster::wkt::read_wkt_noted`]): WKT, else GeoTIFF keys' EPSG code. One that can't be
+/// read gives why, and the declaration as the file gives it.
+fn crs_of(vlrs: &[Vlr]) -> Option<std::result::Result<(Crs, Vec<crate::loss::Note>), (String, String)>> {
+    if let Some(v) = vlrs.iter().find(|v| v.record == 2112) {
+        let wkt = String::from_utf8_lossy(&v.data).trim_end_matches('\0').trim().to_string();
+        if !wkt.is_empty() {
+            let read = if wkt.contains('[') { crate::raster::wkt::read_wkt_noted(&wkt) } else { Crs::parse(&wkt).map(|c| (c, Vec::new())) };
+            return Some(read.map_err(|e| (e, wkt)));
+        }
+    }
+    let keys = vlrs.iter().find(|v| v.user == "LASF_Projection" && v.record == 34735)?;
+    let n = usize::from(u16_at(&keys.data, 6)?).min(256);
+    let mut code = None;
+    for k in 0..n {
+        let at = 8 + k * 8;
+        // A cut-off entry ends the keys; a code found before it stands.
+        let (Some(id), Some(loc), Some(val)) = (u16_at(&keys.data, at), u16_at(&keys.data, at + 2), u16_at(&keys.data, at + 6)) else {
+            break;
+        };
+        // ProjectedCSTypeGeoKey first, else GeographicTypeGeoKey; 32767 is "user defined".
+        if loc == 0 && val != 32767 && val != 0 && (id == 3072 || (id == 2048 && code.is_none())) {
+            code = Some(val);
+        }
+    }
+    let code = code?;
+    Some(
+        Crs::from_epsg(u32::from(code))
+            .map(|c| (c, Vec::new()))
+            .ok_or_else(|| (format!("EPSG:{code} isn't a coordinate system RustGIS converts"), format!("EPSG:{code}"))),
+    )
+}
+
+/// One point's fields, from its record.
+pub(crate) struct Point {
+    x: f64,
+    y: f64,
+    z: f64,
+    intensity: u16,
+    class: u8,
+    ret: u8,
+    rgb: Option<[u16; 3]>,
+}
+
+impl Point {
+    /// The point's row, or none for one whose place isn't a number. With `colours` the row has
+    /// the colour fields: the point's own (shifted to 8 bits when `wide`), or nulls for a point
+    /// without colours in a list whose other tiles have them.
+    fn row(self, id: u64, colours: bool, wide: bool) -> Option<Feature> {
+        let c = Coord::new(self.x, self.y);
+        if !c.is_finite() {
+            return None;
+        }
+        let mut attrs = vec![
+            Value::Float(self.z),
+            Value::Int(i64::from(self.intensity)),
+            Value::Int(i64::from(self.class)),
+            Value::Int(i64::from(self.ret)),
+        ];
+        if colours {
+            match self.rgb {
+                Some(rgb) => attrs.extend(rgb.map(|v| Value::Int(i64::from(if wide { v >> 8 } else { v })))),
+                None => attrs.extend([Value::Null, Value::Null, Value::Null]),
+            }
+        }
+        Some(Feature { id, geometry: Some(Geometry::Point(c)), attrs })
+    }
+}
+
+fn point(h: &Header, rec: &[u8]) -> Option<Point> {
+    let c = |i: usize| -> Option<f64> { Some(f64::from(i32_at(rec, i * 4)?) * h.scale[i] + h.offset[i]) };
+    let (x, y, z) = (c(0)?, c(1)?, c(2)?);
+    let intensity = u16_at(rec, 12)?;
+    let extended = h.format >= 6;
+    let (ret, class) = if extended { (rec.get(14)? & 0x0F, *rec.get(16)?) } else { (rec.get(14)? & 0x07, rec.get(15)? & 0x1F) };
+    let rgb_at = match h.format {
+        2 => Some(20),
+        3 | 5 => Some(28),
+        7 | 8 | 10 => Some(30),
+        _ => None,
+    };
+    let rgb = match rgb_at {
+        Some(at) => Some([u16_at(rec, at)?, u16_at(rec, at + 2)?, u16_at(rec, at + 4)?]),
+        None => None,
+    };
+    Some(Point { x, y, z, intensity, class, ret, rgb })
+}
+
+/// The fields of a cloud's layer, with the colour fields when it has colours.
+pub(crate) fn fields(colours: bool) -> Vec<Field> {
+    let mut fields = vec![
+        Field::new("z", FieldType::Double),
+        Field::new("intensity", FieldType::Integer),
+        Field::new("classification", FieldType::Integer),
+        Field::new("return", FieldType::Integer),
+    ];
+    if colours {
+        for c in ["red", "green", "blue"] {
+            fields.push(Field::new(c, FieldType::Integer));
+        }
+    }
+    fields
+}
+
+/// Reads a LAS or LAZ file, its points kept as the file holds them, held in the coordinate system
+/// it says (or `crs` gives) when RustGIS converts it ([`Dataset::held_in`]). Points with no place
+/// in longitude/latitude are kept too, and said. Refuses files over [`MAX_POINTS`] or missing
+/// records; points with a coordinate that isn't a number are counted skips.
+pub fn read<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>) -> Result<(Dataset, ReadReport)> {
+    let Cloud { ds, report, count, .. } = read_points(r, name, crs, false, MAX_POINTS)?;
+    let read = (ds.features.len() as u64).saturating_add(report.skipped as u64);
+    if read < count {
+        return Err(DataError::Format(format!(
+            "{name}: could not read the whole cloud ({read} of {count} points; a damaged or cut-off file)"
+        )));
+    }
+    Ok((ds, report))
+}
+
+/// A cloud [`read_points`] read.
+pub(crate) struct Cloud {
+    pub(crate) ds: Dataset,
+    pub(crate) report: ReadReport,
+    /// The header's point count.
+    pub(crate) count: u64,
+    /// For a display sample of points held in a system other than longitude/latitude: each
+    /// point's place there, in the order of the features (NaN for one with none).
+    pub(crate) places: Option<Vec<Coord>>,
+}
+
+/// Reads a display sample, retaining the header's original point count for whole-read checks.
+pub(crate) fn read_sample<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>) -> Result<Cloud> {
+    read_points(r, name, crs, true, MAX_POINTS)
+}
+
+/// A tile's part of its list's read: how many of its points it shows, and how many of a LAZ
+/// tile's are decompressed (a list shares one budget, [`MAX_DECOMPRESSED`], among its tiles).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Share {
+    pub(crate) points: u64,
+    pub(crate) decompress: u64,
+}
+
+/// The most points a list's LAZ tiles decompress together.
+pub(crate) const LIST_DECOMPRESSED: u64 = MAX_DECOMPRESSED;
+
+/// The coordinate systems a tile may take, in order: an override for every tile, its own records'
+/// system, then the one its list gives for it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Given<'a> {
+    pub(crate) over: Option<Crs>,
+    pub(crate) listed: Option<Crs>,
+    /// What reading the list's system dropped or approximated, said when the tile takes it.
+    pub(crate) listed_notes: &'a [crate::loss::Note],
+}
+
+/// A display sample of one tile of a list ([`Share`]), as points not yet rows: the list puts them
+/// in its layer ([`push_rows`]) once it has decided how its colours are read. The sampling isn't
+/// said (the list says it once for all its tiles), nor the decompression budget.
+pub(crate) fn read_tile<R: Read + Seek + Send + Sync>(r: R, name: &str, given: Given<'_>, share: Share) -> Result<Points> {
+    points_of(r, name, given, Plan::Tile(share))
+}
+
+/// How a read picks the points it keeps.
+#[derive(Clone, Copy)]
+enum Plan {
+    /// One file: every `stride`-th point, at most `cap`; a LAZ file is decompressed up to
+    /// [`MAX_DECOMPRESSED`] points, and only until the sample is full.
+    File { cap: usize, sample: bool },
+    /// A tile of a list: its share of the points picked evenly from its count, and a LAZ tile
+    /// decompressed to the end of its part of the budget, so its colours and any damage are seen
+    /// past its last kept point.
+    Tile(Share),
+}
+
+/// Which points a read keeps: `n` of the first `readable`, the `k`-th at [`Picks::at`].
+struct Picks {
+    readable: u64,
+    n: u64,
+    stride: Option<u64>,
+}
+
+impl Picks {
+    fn new(plan: Plan, total: u64, compressed: bool) -> Picks {
+        match plan {
+            Plan::File { cap, .. } => {
+                let readable = if compressed { total.min(MAX_DECOMPRESSED) } else { total };
+                let stride = readable.div_ceil(cap.max(1) as u64).max(1);
+                Picks { readable, n: readable.div_ceil(stride), stride: Some(stride) }
+            }
+            Plan::Tile(share) => {
+                let readable = if compressed { total.min(share.decompress.min(MAX_DECOMPRESSED)) } else { total };
+                Picks { readable, n: share.points.min(readable), stride: None }
+            }
+        }
+    }
+
+    /// The index of the `k`-th point kept (`k < n`), spread evenly from the first.
+    fn at(&self, k: u64) -> u64 {
+        match self.stride {
+            Some(stride) => k.saturating_mul(stride),
+            None => u64::try_from(u128::from(k) * u128::from(self.readable) / u128::from(self.n.max(1))).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Whether fewer points are kept than the file has, as a sample.
+    fn sampled(&self, total: u64) -> bool {
+        match self.stride {
+            Some(stride) => stride > 1,
+            None => self.n < total,
+        }
+    }
+}
+
+/// What a read keeps of a file, before its points become rows.
+pub(crate) struct Points {
+    pub(crate) points: Vec<Point>,
+    /// For points held in a system other than longitude/latitude: each kept point's place there
+    /// (NaN for one with none), in the order of the rows, which leave out a point whose own place
+    /// isn't a number.
+    pub(crate) places: Option<Vec<Coord>>,
+    pub(crate) report: ReadReport,
+    /// The header's point count.
+    pub(crate) count: u64,
+    /// The coordinate system taken (the override, the file's, or the list's for it).
+    pub(crate) stated: Option<Crs>,
+    /// A declaration the file gives that can't be read, as it gives it.
+    pub(crate) declared: Option<String>,
+    /// The layer's system and the one its points are held in, when they aren't the defaults.
+    pub(crate) held: Option<(Option<Crs>, Crs)>,
+    pub(crate) colours: bool,
+    /// The brightest colour value read (0 without colours): over the points kept of a LAS file,
+    /// over every point decompressed of a LAZ file.
+    pub(crate) brightest: u16,
+}
+
+/// How [`push_rows`] numbers its rows.
+#[derive(Clone, Copy)]
+pub(crate) enum Ids {
+    /// By each point's place among those read, so one left out leaves a gap (one file).
+    ByPoint,
+    /// One after the other, from the given id (a list's tiles, one after another).
+    From(u64),
+}
+
+/// Puts `points` into `ds` as rows numbered by `ids`, with the colour fields when `colours`
+/// (shifted to 8 bits when `wide`), leaving out those whose place isn't a number; how many went
+/// in. Counts its progress with `counting`, else only looks at Cancel.
+pub(crate) fn push_rows(ds: &mut Dataset, points: Vec<Point>, ids: Ids, colours: bool, wide: bool, counting: bool) -> Result<u64> {
+    let mut added = 0u64;
+    for (i, p) in points.into_iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            if counting {
+                crate::progress::step(if i == 0 { 0 } else { 4096 })?;
+            } else {
+                crate::progress::check()?;
+            }
+        }
+        let id = match ids {
+            Ids::ByPoint => i as u64,
+            Ids::From(first) => first + added,
+        };
+        if let Some(row) = p.row(id, colours, wide) {
+            ds.features.push_row(row);
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
+/// Shared decoder; only a display read may sample an oversized cloud.
+fn read_points<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>, sample: bool, cap: usize) -> Result<Cloud> {
+    let Points { points, places, report, count, held, colours, brightest, .. } =
+        points_of(r, name, Given { over: crs, ..Given::default() }, Plan::File { cap, sample })?;
+    let mut ds = Dataset::new(name, GeometryType::Point, fields(colours));
+    if let Some((crs, held_in)) = held {
+        ds.crs = crs;
+        ds.held_in = held_in;
+    }
+    // LAS colours are 16-bit by the standard, but some writers store 8-bit values: a file whose
+    // colours never pass 255 in the points read is taken as 8-bit. A 16-bit file that dark
+    // throughout can't be told apart, and shows dark either way.
+    crate::progress::begin(points.len());
+    push_rows(&mut ds, points, Ids::ByPoint, colours, brightest > 255, true)?;
+    Ok(Cloud { ds, report, count, places })
+}
+
+/// Reads a file's header, records and the points `plan` picks, with what is lost.
+fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_>, plan: Plan) -> Result<Points> {
+    let mut head = vec![0u8; 375];
+    r.seek(SeekFrom::Start(0))?;
+    let got = read_up_to(&mut r, &mut head)?;
+    head.truncate(got);
+    let h = header(&head)?;
+    if matches!(plan, Plan::File { sample: false, .. }) && h.count > MAX_POINTS as u64 {
+        return Err(DataError::Format(format!("{name}: the file has {} points, more than the {MAX_POINTS} read at once", h.count)));
+    }
+    let mut report = ReadReport::default();
+    let n_vlrs = u32_at(&head, 100).unwrap_or(0);
+    let mut vlrs = read_vlrs(&mut r, u64::from(h.header_size), n_vlrs, false, Some(u64::from(h.point_offset)))?;
+    // LAS 1.4's extended records after the points (a WKT may be there).
+    if h.version.1 >= 4
+        && let (Some(at), Some(n)) = (u64_at(&head, 235), u32_at(&head, 243))
+        && at > 0
+        && n > 0
+    {
+        vlrs.extend(read_vlrs(&mut r, at, n, true, None).unwrap_or_default());
+    }
+    let mut said = false;
+    let mut declared = None;
+    let override_given = given.over.is_some();
+    // The list's system, taken for a tile that gives none it can use: assumed, so said with a code
+    // (#5300), with what reading it lost.
+    let listed = |why: String, report: &mut ReadReport| {
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::AssumedCrs,
+            format!("{name}: {why}; the coordinate system its list gives for it is taken"),
+        ));
+        for note in given.listed_notes.iter().cloned() {
+            report.messages.push(note.prefixed(&format!("{name}: the coordinate system its list gives")));
+        }
+    };
+    let crs = match given.over {
+        Some(c) => Some(c),
+        None => match crs_of(&vlrs) {
+            Some(Ok((c, notes))) => {
+                for note in notes {
+                    report.messages.push(note.prefixed(&format!("{name}: the coordinate system")));
+                }
+                Some(c)
+            }
+            Some(Err((e, raw))) => {
+                declared = Some(raw);
+                said = true;
+                match given.listed {
+                    Some(c) => {
+                        listed(e, &mut report);
+                        Some(c)
+                    }
+                    None => {
+                        report.messages.push(crate::loss::Note::loss(
+                            crate::loss::LossCode::AssumedCrs,
+                            format!("{name}: {e}; coordinates are kept as they are"),
+                        ));
+                        None
+                    }
+                }
+            }
+            None => {
+                if given.listed.is_some() {
+                    listed("it declares no coordinate system".into(), &mut report);
+                } else {
+                    // Why the list's system can't be taken, when it gives one: the tile's one notice
+                    // of its system.
+                    for note in given.listed_notes.iter().cloned() {
+                        report.messages.push(note.prefixed(name));
+                        said = true;
+                    }
+                }
+                given.listed
+            }
+        },
+    };
+    let lonlat_bounds = (-180.0..=180.0).contains(&h.bounds[0])
+        && (-180.0..=180.0).contains(&h.bounds[3])
+        && (-90.0..=90.0).contains(&h.bounds[1])
+        && (-90.0..=90.0).contains(&h.bounds[4]);
+    let transform = match crs {
+        Some(Crs::LonLat) | None => None,
+        Some(c) => match c.transformer() {
+            Ok(t) => Some(t),
+            Err(e) if override_given => return Err(DataError::Format(format!("{name}: the coordinate system: {e}"))),
+            Err(e) => {
+                report.messages.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::AssumedCrs,
+                    format!("{name}: the coordinate system: {e}; coordinates are kept as they are"),
+                ));
+                None
+            }
+        },
+    };
+    if crs.is_none() && !lonlat_bounds && !said {
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::AssumedCrs,
+            format!("{name}: the file doesn't say its coordinate system; coordinates are kept as they are"),
+        ));
+    }
+
+    let colours = has_colour(h.format);
+    let total = h.count;
+    let held = (override_given || total > 0 && transform.is_some()).then(|| (crs, crs.unwrap_or(Crs::LonLat)));
+    let mut kept = Points { points: Vec::new(), places: None, report, count: total, stated: crs, declared, held, colours, brightest: 0 };
+    if total == 0 {
+        return Ok(kept);
+    }
+    let of_a_list = matches!(plan, Plan::Tile(_));
+    let picks = Picks::new(plan, total, h.compressed);
+    let Points { points, report, brightest, .. } = &mut kept;
+    crate::progress::begin(if h.compressed { picks.readable } else { picks.n } as usize);
+    crate::progress::check()?;
+    let rec_len = usize::from(h.record_len);
+    if h.compressed {
+        let vlr = vlrs
+            .iter()
+            .find(|v| v.user == "laszip encoded" && v.record == 22204)
+            .ok_or_else(|| bad("a LAZ file without its laszip record"))?;
+        // A list says its decompression budget once, for all its tiles.
+        if total > MAX_DECOMPRESSED && !of_a_list {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedOverLimit,
+                format!("{name}: only its first {MAX_DECOMPRESSED} of {total} points are read (use a smaller extract for the rest)"),
+            ));
+        }
+        let full = match plan {
+            Plan::File { cap, .. } => Some(cap),
+            Plan::Tile(_) => None,
+        };
+        let read = laz_points(&mut r, &h, &vlr.data, &picks, full, points, brightest)?;
+        if read < picks.readable {
+            // A damaged or cut-off file: the points before the fault, or nothing to show.
+            if read == 0 {
+                return Err(bad(
+                    "its compressed points couldn't be read (a damaged file, or one written with a LAZ variant RustGIS doesn't read)",
+                ));
+            }
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!("{name}: decompression stopped after {read} of {} points (a damaged or cut-off file)", picks.readable),
+            ));
+        }
+    } else {
+        let mut rec = vec![0u8; rec_len];
+        // Where the reader is, so records read one after the other aren't sought (a seek empties a
+        // buffered reader).
+        let mut pos = None;
+        for k in 0..picks.n {
+            if k.is_multiple_of(4096) {
+                crate::progress::step(if k == 0 { 0 } else { 4096 })?;
+            }
+            let at = u64::from(h.point_offset).saturating_add(picks.at(k).saturating_mul(rec_len as u64));
+            if pos != Some(at) {
+                r.seek(SeekFrom::Start(at))?;
+            }
+            pos = Some(at.saturating_add(rec_len as u64));
+            if r.read_exact(&mut rec).is_err() {
+                report.messages.push(crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedFeature,
+                    format!("{name}: the file ends before its last points"),
+                ));
+                break;
+            }
+            if let Some(p) = point(&h, &rec) {
+                *brightest = (*brightest).max(p.rgb.map_or(0, |c| c.into_iter().max().unwrap_or(0)));
+                points.push(p);
+            }
+        }
+    }
+    let sampled = picks.sampled(total);
+    if sampled && !of_a_list {
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedOverLimit,
+            format!("{name}: {} of its {total} points are shown, evenly spread", points.len()),
+        ));
+    }
+    // Kept as the file holds them, held in its system when RustGIS converts it (#2032 C2f-4b).
+    // Each point is converted once to be checked: one with no place in longitude/latitude is
+    // kept too and counted, and a sample keeps the places for its reads to test.
+    let (mut not_numbers, mut unplaced, mut beyond) = (0usize, 0usize, 0usize);
+    let sample = matches!(plan, Plan::File { sample: true, .. } | Plan::Tile(_));
+    let mut places = (sample && transform.is_some()).then(|| Vec::with_capacity(points.len()));
+    crate::progress::begin(points.len());
+    for (i, p) in points.iter().enumerate() {
+        if i.is_multiple_of(4096) {
+            crate::progress::step(if i == 0 { 0 } else { 4096 })?;
+        }
+        let c = Coord::new(p.x, p.y);
+        if !c.is_finite() {
+            not_numbers += 1;
+            continue;
+        }
+        if let Some(t) = &transform {
+            // Counted, not kept: not a missing grid's loss.
+            let place = t.to_lonlat_unnoted(c).filter(|l| l.is_finite());
+            match place {
+                None => unplaced += 1,
+                Some(l) if Extent::new(l.x, l.y, l.x, l.y).beyond_lonlat() => beyond += 1,
+                Some(_) => {}
+            }
+            if let Some(places) = &mut places {
+                places.push(place.unwrap_or(Coord::new(f64::NAN, f64::NAN)));
+            }
+        }
+    }
+    if not_numbers > 0 {
+        report.skipped += not_numbers;
+        let n = if not_numbers == 1 {
+            "one point has a coordinate that isn't a number (NaN or infinite) and was left out".to_string()
+        } else {
+            format!("{not_numbers} points have a coordinate that isn't a number (NaN or infinite) and were left out")
+        };
+        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, format!("{name}: {n}")));
+    }
+    if let (Some(c), Some(_)) = (crs, &transform) {
+        let rows = points.len() - not_numbers;
+        // A sample counts the points it shows, which the notice above says are a sample.
+        let what = if sampled { "points shown" } else { "points" };
+        let notes = crate::io::kept_unplaced_note(what, unplaced, unplaced == rows, c).into_iter();
+        report
+            .messages
+            .extend(notes.chain(crate::io::beyond_lonlat_note(what, beyond, c).map(crate::loss::Note::from)).map(|m| m.prefixed(name)));
+    }
+    kept.places = places;
+    Ok(kept)
+}
+
+fn read_up_to<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(buf.get_mut(got..).unwrap_or_default())? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+/// Decompresses a LAZ file's first `picks.readable` points in order, keeping those `picks` names;
+/// how many were decompressed (fewer when the file is damaged or cut off). With `full`, it stops
+/// once that many are kept, and the rest count as read.
+fn laz_points<R: Read + Seek + Send + Sync>(
+    r: &mut R,
+    h: &Header,
+    vlr: &[u8],
+    picks: &Picks,
+    full: Option<usize>,
+    out: &mut Vec<Point>,
+    brightest: &mut u16,
+) -> Result<u64> {
+    let vlr = laz::LazVlr::from_buffer(vlr).map_err(|e| DataError::Format(format!("LAZ: {e}")))?;
+    r.seek(SeekFrom::Start(u64::from(h.point_offset)))?;
+    let mut dec = laz::LasZipDecompressor::new(&mut *r, vlr).map_err(|e| DataError::Format(format!("LAZ: {e}")))?;
+    let mut rec = vec![0u8; usize::from(h.record_len)];
+    let mut read = 0u64;
+    let (mut k, mut next) = (0u64, if picks.n > 0 { picks.at(0) } else { u64::MAX });
+    for i in 0..picks.readable {
+        if i.is_multiple_of(4096) {
+            crate::progress::step(if i == 0 { 0 } else { 4096 })?;
+        }
+        if dec.decompress_one(&mut rec).is_err() {
+            // A cut-off file: the points read so far.
+            break;
+        }
+        read += 1;
+        let p = point(h, &rec);
+        if let Some(c) = p.as_ref().and_then(|p| p.rgb) {
+            *brightest = (*brightest).max(c.into_iter().max().unwrap_or(0));
+        }
+        if i == next {
+            k += 1;
+            next = if k < picks.n { picks.at(k) } else { u64::MAX };
+            if let Some(p) = p {
+                out.push(p);
+                if full.is_some_and(|cap| out.len() >= cap) {
+                    // The sample is full: the rest of the points count as read.
+                    return Ok(picks.readable);
+                }
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// Reads a LAS or LAZ file held in memory.
+pub fn read_bytes(bytes: &[u8], name: &str, crs: Option<Crs>) -> Result<(Dataset, ReadReport)> {
+    read(std::io::Cursor::new(bytes), name, crs)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A LAS file built in code: `format`, the points (x, y, z, class) and an optional WKT.
+    pub(crate) fn las(minor: u8, format: u8, points: &[(f64, f64, f64, u8)], wkt: Option<&str>) -> Vec<u8> {
+        let header_size: u16 = if minor >= 4 { 375 } else { 227 };
+        let rec_len = RECORD_LEN[usize::from(format)];
+        let vlr = wkt.map(|w| {
+            let mut v = vec![0u8; 54];
+            v[2..17].copy_from_slice(b"LASF_Projection");
+            v[18..20].copy_from_slice(&2112u16.to_le_bytes());
+            v[20..22].copy_from_slice(&(w.len() as u16).to_le_bytes());
+            v.extend_from_slice(w.as_bytes());
+            v
+        });
+        let vlr_len = vlr.as_ref().map_or(0, Vec::len);
+        let point_offset = u32::from(header_size) + vlr_len as u32;
+        let mut b = vec![0u8; usize::from(header_size)];
+        b[0..4].copy_from_slice(b"LASF");
+        b[24] = 1;
+        b[25] = minor;
+        b[94..96].copy_from_slice(&header_size.to_le_bytes());
+        b[96..100].copy_from_slice(&point_offset.to_le_bytes());
+        b[100..104].copy_from_slice(&u32::from(vlr.is_some()).to_le_bytes());
+        b[104] = format;
+        b[105..107].copy_from_slice(&rec_len.to_le_bytes());
+        b[107..111].copy_from_slice(&(points.len() as u32).to_le_bytes());
+        for (i, s) in [0.01f64, 0.01, 0.01].iter().enumerate() {
+            b[131 + i * 8..139 + i * 8].copy_from_slice(&s.to_le_bytes());
+        }
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for p in points {
+            for (k, v) in [p.0, p.1, p.2].iter().enumerate() {
+                lo[k] = lo[k].min(*v);
+                hi[k] = hi[k].max(*v);
+            }
+        }
+        for k in 0..3 {
+            b[179 + k * 16..187 + k * 16].copy_from_slice(&hi[k].to_le_bytes());
+            b[187 + k * 16..195 + k * 16].copy_from_slice(&lo[k].to_le_bytes());
+        }
+        if minor >= 4 {
+            b[247..255].copy_from_slice(&(points.len() as u64).to_le_bytes());
+        }
+        if let Some(v) = vlr {
+            b.extend_from_slice(&v);
+        }
+        for p in points {
+            let mut r = vec![0u8; usize::from(rec_len)];
+            for (k, v) in [p.0, p.1, p.2].iter().enumerate() {
+                r[k * 4..k * 4 + 4].copy_from_slice(&((v / 0.01).round() as i32).to_le_bytes());
+            }
+            r[12..14].copy_from_slice(&100u16.to_le_bytes());
+            if format >= 6 {
+                r[14] = 0x11;
+                r[16] = p.3;
+            } else {
+                r[14] = 0x09;
+                r[15] = p.3;
+            }
+            if format == 2 {
+                r[20..26].copy_from_slice(&[0, 0xFF, 0, 0x80, 0, 0]);
+            }
+            b.extend_from_slice(&r);
+        }
+        b
+    }
+
+    /// Gives point `i` of a format 2 file from [`las`] these colours.
+    pub(crate) fn colour(bytes: &mut [u8], i: usize, rgb: [u16; 3]) {
+        let h = header(bytes).unwrap();
+        let at = h.point_offset as usize + i * usize::from(h.record_len) + 20;
+        for (k, v) in rgb.into_iter().enumerate() {
+            bytes[at + k * 2..at + k * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    /// A file from [`las`] with its points compressed as LAZ, in chunks of `chunk` points.
+    pub(crate) fn laz(plain: &[u8], chunk: u32) -> Vec<u8> {
+        let h = header(plain).unwrap();
+        let start = h.point_offset as usize;
+        let items = laz::LazItemRecordBuilder::default_for_point_format_id(h.format, 0).unwrap();
+        let vlr = laz::LazVlrBuilder::new(items).with_fixed_chunk_size(chunk).build();
+        let mut data = Vec::new();
+        vlr.write_to(&mut data).unwrap();
+        let mut record = vec![0u8; 54];
+        record[2..16].copy_from_slice(b"laszip encoded");
+        record[18..20].copy_from_slice(&22204u16.to_le_bytes());
+        record[20..22].copy_from_slice(&(data.len() as u16).to_le_bytes());
+        let mut out = plain[..start].to_vec();
+        out.extend_from_slice(&record);
+        out.extend_from_slice(&data);
+        let offset = out.len() as u32;
+        out[96..100].copy_from_slice(&offset.to_le_bytes());
+        let vlrs = u32::from_le_bytes(out[100..104].try_into().unwrap()) + 1;
+        out[100..104].copy_from_slice(&vlrs.to_le_bytes());
+        out[104] |= 0x80;
+        // Compressed after the header, so the chunk table's place is the file's.
+        let mut file = std::io::Cursor::new(out);
+        file.set_position(u64::from(offset));
+        let mut compressor = laz::LasZipCompressor::new(&mut file, vlr).unwrap();
+        for rec in plain[start..].chunks(usize::from(h.record_len)) {
+            compressor.compress_one(rec).unwrap();
+        }
+        compressor.done().unwrap();
+        drop(compressor);
+        file.into_inner()
+    }
+
+    /// A LAZ file reads as the LAS file it was made from (the helper the lists' tests use).
+    #[test]
+    fn a_laz_file_reads_as_its_las() {
+        let points: Vec<_> = (0..10).map(|i| (f64::from(i), 2.0 * f64::from(i), 1.0, 2)).collect();
+        let plain = las(2, 2, &points, None);
+        let (from_las, _) = read_bytes(&plain, "a", None).unwrap();
+        let (from_laz, _) = read_bytes(&laz(&plain, 4), "a", None).unwrap();
+        assert_eq!(from_laz.features, from_las.features);
+    }
+
+    #[test]
+    fn colours_and_cut_off_geokeys() {
+        // Colours that never pass 255 are 8-bit values, kept as they are.
+        let mut b = las(2, 2, &[(10.0, 50.0, 1.0, 2), (10.5, 50.5, 2.0, 2)], None);
+        for k in 0..2 {
+            let at = 227 + k * usize::from(RECORD_LEN[2]) + 20;
+            b[at..at + 6].copy_from_slice(&[200, 0, 100, 0, 50, 0]);
+        }
+        let (ds, _) = read_bytes(&b, "t", None).unwrap();
+        assert_eq!(&ds.features[0].attrs[4..], &[Value::Int(200), Value::Int(100), Value::Int(50)]);
+        // GeoTIFF keys claiming three entries but cut off after the first: its code stands.
+        let mut data = Vec::new();
+        for v in [1u16, 1, 0, 3, 3072, 0, 1, 32633] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&2048u16.to_le_bytes());
+        let keys = Vlr { user: "LASF_Projection".into(), record: 34735, data };
+        assert!(matches!(crs_of(&[keys]), Some(Ok((c, notes))) if c == Crs::from_epsg(32633).unwrap() && notes.is_empty()));
+    }
+
+    #[test]
+    fn reads_formats_and_versions() {
+        let pts = [(10.0, 50.0, 300.5, 2), (10.5, 50.5, 310.25, 6)];
+        for (minor, format) in [(0, 0), (2, 1), (2, 2), (3, 3), (4, 6), (4, 7), (4, 10)] {
+            let (ds, report) = read_bytes(&las(minor, format, &pts, None), "t", None).unwrap();
+            assert_eq!(ds.features.len(), 2, "1.{minor} format {format}");
+            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            let f = &ds.features[1];
+            assert_eq!(f.geometry, Some(Geometry::Point(Coord::new(10.5, 50.5))));
+            assert_eq!(f.attrs[0], Value::Float(310.25));
+            assert_eq!(f.attrs[2], Value::Int(6));
+            assert_eq!(f.attrs[3], Value::Int(1));
+            assert_eq!(ds.fields.len(), if matches!(format, 2 | 3 | 7 | 10) { 7 } else { 4 });
+        }
+        // 16-bit colours come out in 8 bits.
+        let (ds, _) = read_bytes(&las(2, 2, &pts, None), "t", None).unwrap();
+        assert_eq!(&ds.features[0].attrs[4..], &[Value::Int(255), Value::Int(128), Value::Int(0)]);
+    }
+
+    #[test]
+    fn reprojects_and_samples() {
+        // UTM 32N metres, with a WKT record.
+        let wkt = r#"PROJCS["WGS 84 / UTM zone 32N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32632"]]"#;
+        let (ds, _) = read_bytes(&las(2, 0, &[(500000.0, 5_000_000.0, 1.0, 1)], Some(wkt)), "t", None).unwrap();
+        // Kept as the file holds it, held in its system, and placed at 9°E through it.
+        assert_eq!(ds.held_in, Crs::Epsg(32632));
+        assert_eq!(ds.crs, Some(Crs::Epsg(32632)));
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(500000.0, 5_000_000.0))));
+        let Geometry::Point(c) = ds.geometry_to_lonlat(ds.features[0].geometry.as_ref().unwrap()).unwrap().into_owned() else { panic!() };
+        assert!((c.x - 9.0).abs() < 1e-6 && (c.y - 45.1535).abs() < 0.001, "{c:?}");
+        // Projected coordinates with no system: kept, and said.
+        let (ds, report) = read_bytes(&las(2, 0, &[(500000.0, 5_000_000.0, 1.0, 1)], None), "t", None).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(report.messages.iter().any(|m| m.contains("doesn't say its coordinate system")));
+        let (ds, report) = read_bytes(&las(2, 0, &[(500000.0, 5_000_000.0, 1.0, 1)], None), "t", Some(Crs::Epsg(32632))).unwrap();
+        assert!(report.messages.is_empty());
+        assert_eq!(ds.held_in, Crs::Epsg(32632));
+        assert!(matches!(ds.features[0].geometry, Some(Geometry::Point(c)) if c.x == 500000.0));
+    }
+
+    /// What reading a WKT record finds is said: UTM zone 17N on NAD 27 bound to WGS 84 by an NTv2
+    /// grid, as PROJ 9.8.1 writes it, is read without the grid, which is said. The WGS 84 zone of
+    /// `reprojects_and_samples` says nothing (#1678).
+    #[test]
+    fn a_wkt_records_notes_are_said() {
+        let bound = crate::raster::wkt::tests::BOUND_BY_A_GRID;
+        let (ds, report) = read_bytes(&las(2, 0, &[(500000.0, 4_800_000.0, 1.0, 1)], Some(bound)), "t", None).unwrap();
+        // On UTM zone 17N's central meridian, 81°W.
+        let lonlat = ds.geometry_to_lonlat(ds.features[0].geometry.as_ref().unwrap()).unwrap().into_owned();
+        assert!(matches!(lonlat, Geometry::Point(c) if (c.x + 81.0).abs() < 1e-3), "{lonlat:?}");
+        let said = "t: the coordinate system: the file's NTv2 transformation to WGS 84 (conus) isn't applied, so positions may be off by as much as that shift";
+        assert_eq!(report.messages, [crate::loss::Note::loss(crate::loss::LossCode::ApproximatedTransformation, said)]);
+        let utm32 = r#"PROJCS["WGS 84 / UTM zone 32N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32632"]]"#;
+        let (_, report) = read_bytes(&las(2, 0, &[(500000.0, 5_000_000.0, 1.0, 1)], Some(utm32)), "t", None).unwrap();
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+    }
+
+    /// A WKT record with a vertical system after its own (`PROJCS[...],VERTCS[...]`, #4827) or
+    /// wrapped in a compound system (`COMPD_CS[...]` / `COMPOUNDCRS[...]`, #4859) reads its
+    /// horizontal system and says `dropped.vertical-crs` with its own loss code, while the
+    /// horizontal form alone says nothing. Trailing vertical systems after another body's system
+    /// are still refused; compound systems on another body report the dropped vertical system.
+    #[test]
+    fn a_wkt_record_with_a_vertical_system_after_its_own_says_it_is_not_kept() {
+        let utm32 = r#"PROJCS["WGS 84 / UTM zone 32N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",9],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32632"]]"#;
+        let utm2 = r#"PROJCRS["WGS 84 / UTM zone 32N",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]],CONVERSION["UTM zone 32N",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",9,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["EPSG",32632]]"#;
+        let heights = r#",VERTCS["NAVD_1988",VDATUM["North_American_Vertical_Datum_1988"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
+        let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1]]"#;
+        let vertcrs = r#"VERTCRS["EGM2008 height",VDATUM["EGM2008 geoid"],CS[vertical,1],AXIS["gravity-related height (H)",up,LENGTHUNIT["metre",1]]]"#;
+        let with_heights = format!("{utm32}{heights}");
+        let compd_cs = format!(r#"COMPD_CS["UTM 32N + NAVD88 height",{utm32},{vert_cs}]"#);
+        let compound_crs = format!(r#"COMPOUNDCRS["UTM 32N + EGM2008 height",{utm2},{vertcrs}]"#);
+        for (wkt, expected_name) in [
+            (with_heights.as_str(), Some("'NAVD_1988'")),
+            (utm32, None),
+            (compd_cs.as_str(), Some("'NAVD88 height'")),
+            (compound_crs.as_str(), Some("'EGM2008 height'")),
+            (utm2, None),
+        ] {
+            let expected_dropped = usize::from(expected_name.is_some());
+            let bytes = las(2, 0, &[(500000.0, 5_000_000.0, 1.0, 1)], Some(wkt));
+            let (ds, report) = read_bytes(&bytes, "t", None).unwrap();
+            assert_eq!(ds.crs, Some(Crs::Epsg(32632)));
+            assert_eq!(ds.held_in, Crs::Epsg(32632));
+            let lonlat = ds.geometry_to_lonlat(ds.features[0].geometry.as_ref().unwrap()).unwrap().into_owned();
+            assert!(matches!(lonlat, Geometry::Point(c) if (c.x - 9.0).abs() < 1e-6 && (c.y - 45.1535).abs() < 0.001), "{lonlat:?}");
+            let dropped: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), expected_dropped, "{:?}", report.messages);
+            if let Some(name) = expected_name {
+                assert!(dropped.iter().all(|n| n.text.contains(name)), "{dropped:?}");
+            }
+            assert!(report.messages.iter().all(|n| n.loss != Some(crate::loss::LossCode::AssumedCrs)), "{:?}", report.messages);
+            let src = crate::source::open_bytes("t.las", bytes, None).unwrap();
+            assert_eq!(
+                src.info().notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count(),
+                expected_dropped,
+                "{:?}",
+                src.info().notes
+            );
+        }
+        // Beside another loss, each keeps its own loss code.
+        let both_wkt = format!("{}{heights}", crate::raster::wkt::tests::BOUND_BY_A_GRID);
+        let (_, report) = read_bytes(&las(2, 0, &[(500000.0, 4_800_000.0, 1.0, 1)], Some(&both_wkt)), "t", None).unwrap();
+        assert_eq!(report.messages.len(), 2, "{:?}", report.messages);
+        assert!(report.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::ApproximatedTransformation)), "{:?}", report.messages);
+        assert!(report.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)), "{:?}", report.messages);
+        // After another body's system, trailing VERTCS is still refused; a compound system reports
+        // its dropped vertical system beside the body's note.
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let (_, report) = read_bytes(&las(2, 0, &[(10.0, 20.0, 1.0, 1)], Some(&format!("{mars}{heights}"))), "t", None).unwrap();
+        assert!(report.messages.iter().all(|n| n.loss != Some(crate::loss::LossCode::DroppedVerticalCrs)), "{:?}", report.messages);
+        assert!(report.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::AssumedCrs)), "{:?}", report.messages);
+        let (ds, report) =
+            read_bytes(&las(2, 0, &[(10.0, 20.0, 1.0, 1)], Some(&format!(r#"COMPD_CS["m",{mars},{vert_cs}]"#))), "t", None).unwrap();
+        assert!(ds.crs.is_some_and(Crs::is_planetary), "{:?}", ds.crs);
+        assert!(report.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)), "{:?}", report.messages);
+        assert!(report.messages.iter().all(|n| n.loss != Some(crate::loss::LossCode::AssumedCrs)), "{:?}", report.messages);
+        // Real-world KyFromAbove Phase 3 LAS 1.4 record: numeric EPSG authorities, ESRI VERTCS with
+        // VDATUM/PARAMETERs, and the LAS standard's trailing NUL byte.
+        let ky = concat!(
+            r#"PROJCS["NAD_1983_StatePlane_Kentucky_FIPS_1600_Feet",GEOGCS["GCS_North_American_1983",DATUM["D_North_American_1983",SPHEROID["GRS_1980",6378137.0,298.257222101]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Lambert_Conformal_Conic"],PARAMETER["False_Easting",4921250.0],PARAMETER["False_Northing",3280833.333333333],PARAMETER["Central_Meridian",-85.75],PARAMETER["Standard_Parallel_1",37.08333333333334],PARAMETER["Standard_Parallel_2",38.66666666666666],PARAMETER["Latitude_Of_Origin",36.33333333333334],UNIT["Foot_US",0.3048006096012192],AUTHORITY["EPSG",3089]],"#,
+            r#"VERTCS["NAVD88_height_(ftUS)",VDATUM["North_American_Vertical_Datum_1988"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Foot_US",0.3048006096012192],AUTHORITY["EPSG",6360]]"#,
+            "\0"
+        );
+        let (ds, report) = read_bytes(&las(4, 8, &[(4_921_250.0, 3_280_833.33, 800.0, 2)], Some(ky)), "ky", None).unwrap();
+        assert_eq!(ds.crs, Some(Crs::Epsg(3089)));
+        assert_eq!(ds.held_in, Crs::Epsg(3089));
+        let lonlat = ds.geometry_to_lonlat(ds.features[0].geometry.as_ref().unwrap()).unwrap().into_owned();
+        assert!(matches!(lonlat, Geometry::Point(c) if (c.x + 85.75).abs() < 1e-4 && (c.y - 36.3333).abs() < 1e-4), "{lonlat:?}");
+        assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedVerticalCrs));
+        assert!(report.messages[0].text.contains("'NAVD88_height_(ftUS)'"), "{:?}", report.messages);
+    }
+
+    /// Oversized legacy and LAS 1.4 counts are refused before records or LAZ metadata are needed.
+    #[test]
+    fn oversized_whole_reads_are_refused() {
+        let count = MAX_POINTS as u64 + 1;
+        for minor in [2, 4] {
+            let mut bytes = las(minor, 0, &[(1.0, 2.0, 3.0, 2)], None);
+            bytes[107..111].copy_from_slice(&(count as u32).to_le_bytes());
+            if minor == 4 {
+                bytes[247..255].copy_from_slice(&count.to_le_bytes());
+            }
+            for compressed in [false, true] {
+                bytes[104] = if compressed { 0x80 } else { 0 };
+                let err = read_bytes(&bytes, "oversized", None).unwrap_err().to_string();
+                assert!(err.contains(&count.to_string()) && err.contains(&MAX_POINTS.to_string()), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn sampled_source_keeps_original_count_and_refuses_materialization() {
+        let count = MAX_POINTS as u64 + 1;
+        let mut bytes = las(4, 0, &[(1.0, 2.0, 3.0, 2), (1.5, 2.5, 4.0, 2)], None);
+        let clean = crate::source::open_bytes("clean.las", bytes.clone(), None).unwrap();
+        let (ds, report) = crate::source::materialize(clean.as_ref()).unwrap();
+        assert_eq!(ds.features.len(), 2);
+        assert!(report.messages.is_empty());
+        bytes[247..255].copy_from_slice(&count.to_le_bytes());
+        let src = crate::source::open_bytes("oversized.las", bytes.clone(), None).unwrap();
+        assert_eq!(src.info().count, Some(count));
+        let batch = src.read(&crate::source::Request::all()).unwrap();
+        assert!(!batch.complete);
+        assert_eq!(batch.matched, count);
+        assert!(!batch.features.is_empty());
+        assert!(src.info().notes.iter().any(|m| m.contains("points") && m.contains(&count.to_string())));
+        assert!(crate::source::materialize(src.as_ref()).is_err());
+        assert!(crate::io::read_bytes("oversized.las", &bytes).is_err());
+        assert!(crate::io::read_owned("oversized.las", bytes).is_err());
+    }
+
+    /// A point with a coordinate that isn't a number is a disclosed skip, read whole or through
+    /// the source, while missing records still prevent a whole read.
+    #[test]
+    fn source_materializes_with_counted_losses() {
+        let mut bytes = las(2, 0, &[(0.0, 0.0, 3.0, 2), (1.0, 0.0, 4.0, 2), (0.0, 0.0, 5.0, 2)], Some("EPSG:32632"));
+        // A finite scale overflows only the second point's X during coordinate decoding: the one in
+        // the middle.
+        bytes[131..139].copy_from_slice(&f64::MAX.to_le_bytes());
+        let (direct, report) = read_bytes(&bytes, "lossy", None).unwrap();
+        assert_eq!(direct.features.len(), 2);
+        assert!(!direct.crs_incomplete);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(
+            report.messages.texts().collect::<Vec<_>>(),
+            ["lossy: one point has a coordinate that isn't a number (NaN or infinite) and was left out"]
+        );
+        let src = crate::source::open_bytes("lossy.las", bytes.clone(), None).unwrap();
+        assert_eq!(src.info().count, Some(3));
+        let (ds, report) = crate::source::materialize(src.as_ref()).unwrap();
+        assert_eq!(ds.features, direct.features);
+        assert!(!ds.crs_incomplete);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+        // The sample's places stay in step with its points past the one left out: the point after
+        // it is found by its own place.
+        let around = Extent::new(4.0, -1.0, 5.0, 1.0);
+        let batch = src.read(&crate::source::Request { extent: Some(around), limit: 10, own: None }).unwrap();
+        assert_eq!(batch.features.iter().map(|f| f.id).collect::<Vec<_>>(), [0, 2]);
+        bytes.truncate(bytes.len() - usize::from(RECORD_LEN[0]));
+        assert!(crate::io::read_bytes("truncated.las", &bytes).is_err());
+        let truncated = crate::source::open_bytes("truncated.las", bytes, None).unwrap();
+        assert!(crate::source::materialize(truncated.as_ref()).is_err());
+    }
+
+    /// A point with no place in longitude/latitude is kept as the file holds it and said once,
+    /// read whole or through the source (#2032 C2f-4b), as a `dropped.geometry` loss: the point is
+    /// unchanged, so Define Projection may give the cloud another system. A cloud whose points
+    /// all place says nothing of it.
+    #[test]
+    fn a_point_with_no_place_is_kept_and_said() {
+        let bytes = las(2, 0, &[(500_000.0, 5_000_000.0, 3.0, 2), (20_000_000.0, 0.0, 4.0, 2)], Some("EPSG:32632"));
+        let direct = crate::io::read_bytes("far.las", &bytes).unwrap();
+        let src = crate::source::open_bytes("far.las", bytes, None).unwrap();
+        let materialized = crate::source::materialize(src.as_ref()).unwrap();
+        let said = "one of the points has a place in EPSG:32632 that can't be given in longitude/latitude: it is kept as the file holds it, but doesn't draw";
+        for (ds, report) in [direct, materialized] {
+            assert_eq!(ds.features.len(), 2);
+            assert_eq!(ds.held_in, Crs::Epsg(32632));
+            assert_eq!(report.skipped, 0);
+            assert!(!ds.crs_incomplete);
+            assert_eq!(report.messages.iter().filter(|m| m.ends_with(said)).count(), 1, "{:?}", report.messages);
+            let coded =
+                |r: &crate::ReadReport| r.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedGeometry)).count();
+            assert_eq!(coded(&report), 1, "{:?}", report.messages);
+            assert!(crate::io::define_projection(&ds, Crs::WebMercator).is_ok());
+        }
+        // Both points place: no such notice, read either way.
+        let clean = las(2, 0, &[(500_000.0, 5_000_000.0, 3.0, 2), (500_100.0, 5_000_100.0, 4.0, 2)], Some("EPSG:32632"));
+        let direct = crate::io::read_bytes("near.las", &clean).unwrap();
+        let src = crate::source::open_bytes("near.las", clean, None).unwrap();
+        for (_, report) in [direct, crate::source::materialize(src.as_ref()).unwrap()] {
+            assert!(report.messages.iter().all(|m| m.loss != Some(crate::loss::LossCode::DroppedGeometry)), "{:?}", report.messages);
+        }
+    }
+
+    /// The source reads a box in longitude/latitude by the points' places there, which a point
+    /// with none is outside of, and a box in the file's own system by the points as they are.
+    #[test]
+    fn a_point_with_no_place_is_outside_a_box_in_longitude_latitude() {
+        let bytes = las(2, 0, &[(500_000.0, 5_000_000.0, 3.0, 2), (20_000_000.0, 0.0, 4.0, 2)], Some("EPSG:32632"));
+        let src = crate::source::open_bytes("far.las", bytes, None).unwrap();
+        let ids = |req: &crate::source::Request| src.read(req).unwrap().features.iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(&crate::source::Request::all()), [0, 1]);
+        let around = Extent::new(8.0, 44.0, 10.0, 46.0);
+        assert_eq!(ids(&crate::source::Request { extent: Some(around), limit: 10, own: None }), [0]);
+        let world = Extent::new(-180.0, -90.0, 180.0, 90.0);
+        assert_eq!(ids(&crate::source::Request { extent: Some(world), limit: 10, own: None }), [0]);
+        let east = Extent::new(19_000_000.0, -1.0, 21_000_000.0, 1.0);
+        let own = crate::source::Request { extent: Some(world), limit: 10, own: Some((Crs::Epsg(32632), east)) };
+        assert_eq!(ids(&own), [1]);
+        // The extent is the place that has one.
+        let e = src.info().extent;
+        assert!((e.min_x - 9.0).abs() < 1e-6 && (e.max_y - 45.1535).abs() < 0.001, "{e:?}");
+    }
+
+    /// A cloud none of whose points has a place in the system it says is said so, and Define
+    /// Projection can give it the one they are in.
+    #[test]
+    fn a_cloud_with_no_place_can_be_given_its_system() {
+        let bytes = las(2, 0, &[(20_000_000.0, 0.0, 3.0, 2), (19_000_000.0, 100.0, 4.0, 2)], Some("EPSG:32632"));
+        let (ds, report) = crate::io::read_bytes("mercator.las", &bytes).unwrap();
+        assert_eq!(ds.features.len(), 2);
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.iter().any(|m| m.contains("none of the points has a place")), "{:?}", report.messages);
+        let fixed = crate::io::define_projection(&ds, Crs::WebMercator).unwrap();
+        assert!(matches!(fixed.features[0].geometry, Some(Geometry::Point(c)) if c == Coord::new(20_000_000.0, 0.0)));
+    }
+
+    #[test]
+    fn hostile_files_never_panic() {
+        let b = las(4, 7, &[(1.0, 2.0, 3.0, 2), (1.5, 2.5, 3.5, 5), (1.2, 2.2, 3.2, 9)], Some("GEOGCS[\"x\"]"));
+        for n in 0..b.len() {
+            let _ = read_bytes(&b[..n], "t", None);
+        }
+        // Lies in the header: a huge count, a zero scale, a short record.
+        let mut lie = b.clone();
+        lie[247..255].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(read_bytes(&lie, "t", None).is_err());
+        let shown = crate::source::open_bytes("lie.las", lie, None).unwrap();
+        assert_eq!(shown.info().count, Some(u64::MAX));
+        assert!(crate::source::materialize(shown.as_ref()).is_err());
+        let mut zero = b.clone();
+        zero[131..139].copy_from_slice(&0f64.to_le_bytes());
+        assert!(read_bytes(&zero, "t", None).is_err());
+        let mut short = b.clone();
+        short[105..107].copy_from_slice(&10u16.to_le_bytes());
+        assert!(read_bytes(&short, "t", None).is_err());
+        assert!(read_bytes(b"LASF", "t", None).is_err() && read_bytes(b"", "t", None).is_err());
+    }
+}

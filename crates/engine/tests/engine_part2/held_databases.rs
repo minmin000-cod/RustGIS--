@@ -1,0 +1,722 @@
+//! Database tables and GeoPackage edit sessions held in their own coordinate system (#2032
+//! C2f-2): read as the table holds it, and edits written back into it, without a round trip
+//! through longitude/latitude.
+
+use rustgis_engine::{Project, Session};
+use serde_json::json;
+
+/// Reads `RUSTGIS_TEST_POSTGIS`, stripping a `postgres:` label prefix without touching `postgres://` URIs.
+#[cfg(not(target_arch = "wasm32"))]
+fn test_postgis_url() -> Option<String> {
+    let url = match std::env::var("RUSTGIS_TEST_POSTGIS") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            assert!(
+                std::env::var_os("RUSTGIS_REQUIRE_POSTGIS").is_none(),
+                "RUSTGIS_REQUIRE_POSTGIS is set but RUSTGIS_TEST_POSTGIS is missing or empty"
+            );
+            return None;
+        }
+    };
+    Some(url.strip_prefix("postgres:").filter(|r| !r.starts_with("//")).unwrap_or(&url).to_string())
+}
+
+/// A table in LV95 is loaded for editing held in LV95, with the table's coordinates exactly; an
+/// attribute edit leaves its geometry as it was, to the bit, and a feature added lands in LV95
+/// where `cs2cs` puts it. A layer held in longitude/latitude, as a project saved by an older
+/// release holds one, still saves through the server's conversion, leaving the geometry of a row
+/// whose name changed untouched. `RUSTGIS_TEST_POSTGIS` names a database (`postgresql://…`)
+/// where the test may make and drop a table of its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_lv95_live() {
+    /// Drops the test's table, however the test ends.
+    struct Cleanup(String, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut c) = postgres::Client::connect(&self.0, postgres::NoTls) {
+                let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS public.{}", self.1));
+            }
+        }
+    }
+    let Some(url) = test_postgis_url() else { return };
+    let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let table = format!("rustgis_lv95_test_{}", std::process::id());
+    let _cleanup = Cleanup(url.clone(), table.clone());
+    db.batch_execute(&format!(
+        "CREATE TABLE public.{table} (id int PRIMARY KEY, name text, geom geometry(Point, 2056));
+         INSERT INTO public.{table} VALUES (1, 'Bern', ST_SetSRID(ST_MakePoint(2600000.123, 1200000.456), 2056)),
+           (2, 'Thun', ST_SetSRID(ST_MakePoint(2614000.5, 1178000.25), 2056));"
+    ))
+    .unwrap();
+    let text = |db: &mut postgres::Client, id: i32| -> String {
+        db.query_one(format!("SELECT ST_AsText(geom) || ' ' || ST_SRID(geom) FROM public.{table} WHERE id = $1").as_str(), &[&id])
+            .unwrap()
+            .get(0)
+    };
+    let before = text(&mut db, 1);
+
+    let mut s = crate::common::new_session(Project::default());
+    s.run("pg.connect", &json!({"connection": url})).unwrap();
+    let r = s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "T"})).unwrap();
+    let id = r["layers"][0].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    let lv95 = rustgis_data::raster::Crs::from_epsg(2056).unwrap();
+    {
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.dataset.coord_crs(), lv95);
+        let bern = l.dataset.features.iter().find(|f| f.id == 1).unwrap();
+        assert_eq!(bern.geometry, Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(2_600_000.123, 1_200_000.456))));
+    }
+    let row_of = |s: &Session, key: u64| s.map().layer(id).unwrap().dataset.features.iter().position(|f| f.id == key).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 1), "field": "name", "value": "Bärn"})).unwrap();
+    // Thun in WGS 84, as `cs2cs EPSG:4326 EPSG:2056` places it: 2614000.0 1178000.0 (to 1 mm).
+    s.run(
+        "edit.addFeature",
+        &json!({"layer": "T", "geometry": {"type": "Point", "coordinates": [7.6280021, 46.7536016]}, "attributes": {"id": 3, "name": "new"}}),
+    )
+    .unwrap();
+    let r = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!((r["inserted"].as_u64(), r["updated"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!(text(&mut db, 1), before, "an attribute edit leaves the geometry as the table held it");
+    let (x, y, srid): (f64, f64, i32) = {
+        let row =
+            db.query_one(format!("SELECT ST_X(geom), ST_Y(geom), ST_SRID(geom) FROM public.{table} WHERE id = 3").as_str(), &[]).unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    };
+    assert_eq!(srid, 2056);
+    let want = rustgis_data::raster::Crs::LonLat
+        .to(lv95)
+        .unwrap()
+        .geometry(&rustgis_data::Geometry::Point(rustgis_geom::Coord::new(7.6280021, 46.7536016)));
+    let rustgis_data::Geometry::Point(want) = want else { panic!() };
+    assert!((x - want.x).abs() < 1e-6 && (y - want.y).abs() < 1e-6, "{x} {y} vs {want:?}");
+
+    // Held in longitude/latitude, as a project saved before RustGIS kept a table's own
+    // coordinates holds it: saved through the server's conversion, as before.
+    s.run("pg.discardEdits", &json!({"layer": "T"})).unwrap();
+    {
+        // Its geometry as the server converted it then.
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let mut rows: Vec<_> = l.dataset.features.iter().cloned().collect();
+        for f in &mut rows {
+            let wkb: Vec<u8> = db
+                .query_one(
+                    format!("SELECT ST_AsBinary(ST_Transform(geom, 4326)) FROM public.{table} WHERE id = $1").as_str(),
+                    &[&(f.id as i32)],
+                )
+                .unwrap()
+                .get(0);
+            f.geometry = rustgis_data::wkb::decode(&wkb);
+        }
+        l.dataset.features = rows.into();
+        l.dataset.held_in = rustgis_data::raster::Crs::LonLat;
+        l.touch_geometry();
+    }
+    let baseline = s.map().layer(id).unwrap().dataset.features.clone();
+    if let Some(pg) = s.map_mut().layer_mut(id).unwrap().postgis.as_mut() {
+        pg.versions = rustgis_map::source::versions_of(baseline.rows(), &pg.versions, &Default::default());
+    }
+    let before = text(&mut db, 2);
+    s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 2), "field": "name", "value": "Thoune"})).unwrap();
+    let r = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(r["updated"].as_u64(), Some(1), "{r}");
+    assert_eq!(text(&mut db, 2), before, "the server's lon/lat compares equal, so the geometry isn't rewritten");
+    let name: String = db.query_one(format!("SELECT name FROM public.{table} WHERE id = 2").as_str(), &[]).unwrap().get(0);
+    assert_eq!(name, "Thoune");
+
+    // Held in a third system (UTM 32N): converted straight to LV95 and back, so an attribute
+    // edit leaves the stored geometry as it is, byte for byte, and a moved point lands where
+    // LV95 puts it.
+    s.run("pg.discardEdits", &json!({"layer": "T"})).unwrap();
+    let utm = rustgis_data::raster::Crs::from_epsg(32632).unwrap();
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset = rustgis_data::io::project(&l.dataset, utm).unwrap();
+        l.touch_geometry();
+    }
+    let baseline = s.map().layer(id).unwrap().dataset.features.clone();
+    if let Some(pg) = s.map_mut().layer_mut(id).unwrap().postgis.as_mut() {
+        pg.versions = rustgis_map::source::versions_of(baseline.rows(), &pg.versions, &Default::default());
+    }
+    let bytes = |db: &mut postgres::Client, id: i32| -> String {
+        db.query_one(
+            format!("SELECT encode(ST_AsBinary(geom), 'hex') || ' ' || ST_SRID(geom) FROM public.{table} WHERE id = $1").as_str(),
+            &[&id],
+        )
+        .unwrap()
+        .get(0)
+    };
+    let before = bytes(&mut db, 1);
+    s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 1), "field": "name", "value": "Berne"})).unwrap();
+    let r = s.run("pg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(r["updated"].as_u64(), Some(1), "{r}");
+    assert_eq!(bytes(&mut db, 1), before, "an attribute edit leaves the geometry as the table holds it");
+    assert_eq!(s.map().layer(id).unwrap().dataset.coord_crs(), utm);
+}
+
+/// A GeoPackage table in LV95 loaded for editing is held in LV95 with its stored coordinates; an
+/// attribute edit leaves the stored geometry as it was, byte for byte, and a feature added lands
+/// where `cs2cs` puts it. A layer held in longitude/latitude, as a project saved by an older
+/// release holds one, still saves, leaving the geometry of a row whose name changed untouched.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geopackage_edit_session_works_in_the_tables_own_system() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value, raster::Crs};
+    let dir = std::env::temp_dir().join(format!("rustgis-held-gpkg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("towns.gpkg");
+    let lv95 = Crs::from_epsg(2056).unwrap();
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(Coord::new(2_600_000.123, 1_200_000.456))), vec![Value::Text("Bern".into())]);
+    ds.push(Some(Geometry::Point(Coord::new(2_614_000.5, 1_178_000.25))), vec![Value::Text("Thun".into())]);
+    ds.crs = Some(lv95);
+    ds.held_in = lv95;
+    rustgis_data::io::write_path_in(&ds, &path, lv95).unwrap();
+    let blob = |fid: i64| -> Vec<u8> {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("SELECT geom FROM towns WHERE fid = ?1", [fid], |r| r.get(0)).unwrap()
+    };
+    let (bern, thun) = (blob(1), blob(2));
+
+    let mut s = crate::common::new_session(Project::default());
+    let loaded = s.run("gpkg.addLayer", &json!({"path": path, "table": "towns", "name": "T"})).unwrap();
+    let id = loaded["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    {
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.dataset.coord_crs(), lv95);
+        assert_eq!(l.dataset.features.iter().next().unwrap().geometry, Some(Geometry::Point(Coord::new(2_600_000.123, 1_200_000.456))));
+    }
+    let row_of = |s: &Session, key: u64| s.map().layer(id).unwrap().dataset.features.iter().position(|f| f.id == key).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 1), "field": "name", "value": "Bärn"})).unwrap();
+    s.run(
+        "edit.addFeature",
+        &json!({"layer": "T", "geometry": {"type": "Point", "coordinates": [7.6280021, 46.7536016]}, "attributes": {"name": "new"}}),
+    )
+    .unwrap();
+    let r = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(r["saved"], true, "{r}");
+    assert_eq!(blob(1), bern, "an attribute edit leaves the stored geometry as it was");
+    let (back, _) = rustgis_data::io::read_path(&path).unwrap();
+    let added = back.features.iter().find(|f| f.attrs[0] == Value::Text("new".into())).unwrap();
+    let want = Crs::LonLat.to(lv95).unwrap().geometry(&Geometry::Point(Coord::new(7.6280021, 46.7536016)));
+    let (Some(Geometry::Point(a)), Geometry::Point(w)) = (added.geometry.clone(), want) else { panic!() };
+    assert!((a.x - w.x).abs() < 1e-6 && (a.y - w.y).abs() < 1e-6, "{a:?} vs {w:?}");
+    assert_eq!(s.map().layer(id).unwrap().dataset.coord_crs(), lv95);
+
+    // Saved and opened again: the project says it keeps native coordinates, and the layer, held
+    // in LV95 as read back, saves its next edit in LV95.
+    let (text, _) = s.project.saved_text(None).unwrap();
+    assert!(text.contains("native-coordinates"), "the project requires native coordinates");
+    let mut s = crate::common::new_session(Project::from_json(&text).unwrap());
+    let id = s.map().layers.iter().find(|l| l.name == "T").unwrap().id;
+    s.map_mut().editing.settings.enabled = true;
+    assert_eq!(s.map().layer(id).unwrap().dataset.coord_crs(), lv95);
+    s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 1), "field": "name", "value": "Berne"})).unwrap();
+    let r = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(r["saved"], true, "{r}");
+    assert_eq!(blob(1), bern, "still the stored geometry");
+
+    // Held in longitude/latitude, as a project saved before RustGIS kept a table's own
+    // coordinates holds it: saved as before.
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset = rustgis_data::io::project(&l.dataset, Crs::LonLat).unwrap();
+        l.touch_geometry();
+        if let Some(g) = l.gpkg.as_mut() {
+            g.versions = rustgis_map::source::versions_of(l.dataset.features.rows(), &g.versions, &Default::default());
+        }
+    }
+    s.run("edit.setValue", &json!({"layer": "T", "row": row_of(&s, 2), "field": "name", "value": "Thoune"})).unwrap();
+    let r = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap();
+    assert_eq!(r["saved"], true, "{r}");
+    assert_eq!(blob(2), thun, "the geometry of a renamed row isn't rewritten");
+    assert_eq!(s.map().layer(id).unwrap().dataset.coord_crs(), Crs::LonLat);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A GeoPackage layer held in a system that is neither the table's nor longitude/latitude saves
+/// straight from it, and the rows read back come in it too, so two attribute saves leave the
+/// stored geometry and the layer's as they were, byte for byte.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geopackage_layer_held_in_a_third_system_saves_twice_in_place() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value, raster::Crs};
+    let dir = std::env::temp_dir().join(format!("rustgis-held-gpkg3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("towns.gpkg");
+    let lv95 = Crs::from_epsg(2056).unwrap();
+    let utm = Crs::from_epsg(32632).unwrap();
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(Coord::new(2_600_000.123, 1_200_000.456))), vec![Value::Text("Bern".into())]);
+    ds.crs = Some(lv95);
+    ds.held_in = lv95;
+    rustgis_data::io::write_path_in(&ds, &path, lv95).unwrap();
+    let mut s = crate::common::new_session(Project::default());
+    let loaded = s.run("gpkg.addLayer", &json!({"path": path, "table": "towns", "name": "T"})).unwrap();
+    let id = loaded["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    let in_utm = {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset = rustgis_data::io::project(&l.dataset, utm).unwrap();
+        l.touch_geometry();
+        if let Some(g) = l.gpkg.as_mut() {
+            g.versions = rustgis_map::source::versions_of(l.dataset.features.rows(), &g.versions, &Default::default());
+        }
+        let Some(Geometry::Point(c)) = l.dataset.features.geometry(0) else { panic!() };
+        *c
+    };
+    let blob = || -> Vec<u8> {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("SELECT geom FROM towns WHERE fid = 1", [], |r| r.get(0)).unwrap()
+    };
+    let bern = blob();
+    // Converted straight from LV95 and back, as the layer was: an attribute edit leaves the
+    // stored geometry as it is, byte for byte, and the layer keeps its point.
+    for name in ["Bärn", "Berne"] {
+        s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": name})).unwrap();
+        let r = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap();
+        assert_eq!(r["saved"], true, "{r}");
+        let l = s.map().layer(id).unwrap();
+        assert_eq!(l.dataset.coord_crs(), utm);
+        assert_eq!(l.dataset.features.iter().next().unwrap().geometry, Some(Geometry::Point(in_utm)), "{name}");
+        assert_eq!(blob(), bern, "{name}: the table keeps it as stored");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new feature of a GeoPackage layer held in a third system with a coordinate that isn't a
+/// number is named as one on save, not as "row new".
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_geopackage_save_names_a_new_feature_as_one() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value, raster::Crs};
+    let dir = std::env::temp_dir().join(format!("rustgis-held-gpkg-unread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("towns.gpkg");
+    let lv95 = Crs::from_epsg(2056).unwrap();
+    let utm = Crs::from_epsg(32632).unwrap();
+    let mut ds = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(Coord::new(2_600_000.123, 1_200_000.456))), vec![Value::Text("Bern".into())]);
+    ds.push(Some(Geometry::Point(Coord::new(2_601_000.0, 1_201_000.0))), vec![Value::Text("Thun".into())]);
+    ds.crs = Some(lv95);
+    ds.held_in = lv95;
+    rustgis_data::io::write_path_in(&ds, &path, lv95).unwrap();
+    let load = |s: &mut Session| {
+        let loaded = s.run("gpkg.addLayer", &json!({"path": path, "table": "towns", "name": "T"})).unwrap();
+        let id = loaded["layer"].as_u64().unwrap() as u32;
+        s.map_mut().editing.settings.enabled = true;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset = rustgis_data::io::project(&l.dataset, utm).unwrap();
+        l.touch_geometry();
+        if let Some(g) = l.gpkg.as_mut() {
+            g.versions = rustgis_map::source::versions_of(l.dataset.features.rows(), &g.versions, &Default::default());
+        }
+        id
+    };
+    // A new feature whose coordinate isn't a number.
+    let mut s = crate::common::new_session(Project::default());
+    let id = load(&mut s);
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.dataset.push(Some(Geometry::Point(Coord::new(f64::NAN, 5_000_000.0))), vec![Value::Text("Nowhere".into())]);
+        l.touch_geometry();
+    }
+    let e = s.run("gpkg.saveEdits", &json!({"layer": "T"})).unwrap_err();
+    assert!(e.contains("a new feature: its geometry has a coordinate that isn't a number") && !e.contains("row new"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A column of no fixed coordinate system whose rows say none (SRID 0), loaded with `"crs"`, is
+/// held in that system: read as stored, and edits written back as stored, still with SRID 0.
+/// `RUSTGIS_TEST_POSTGIS` names a database (`postgresql://…`) where the test may make and drop a
+/// table of its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_srid_zero_with_a_crs_live() {
+    /// Drops the test's table, however the test ends.
+    struct Cleanup(String, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut c) = postgres::Client::connect(&self.0, postgres::NoTls) {
+                let _ = c.batch_execute(&format!("DROP TABLE IF EXISTS public.{}", self.1));
+            }
+        }
+    }
+    let Some(url) = test_postgis_url() else { return };
+    let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let table = format!("rustgis_srid0_test_{}", std::process::id());
+    let _cleanup = Cleanup(url.clone(), table.clone());
+    db.batch_execute(&format!(
+        "CREATE TABLE public.{table} (id int PRIMARY KEY, name text, geom geometry);
+         INSERT INTO public.{table} VALUES (1, 'Bern', ST_MakePoint(2600000.123, 1200000.456));"
+    ))
+    .unwrap();
+    let mut s = crate::common::new_session(Project::default());
+    s.run("pg.connect", &json!({"connection": url})).unwrap();
+    let r = s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "Z", "crs": "EPSG:2056"})).unwrap();
+    let id = r["layers"][0].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    let lv95 = rustgis_data::raster::Crs::from_epsg(2056).unwrap();
+    let l = s.map().layer(id).unwrap();
+    assert_eq!(l.dataset.coord_crs(), lv95);
+    assert_eq!(
+        l.dataset.features.iter().next().unwrap().geometry,
+        Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(2_600_000.123, 1_200_000.456)))
+    );
+    s.run(
+        "edit.addFeature",
+        &json!({"layer": "Z", "geometry": {"type": "Point", "coordinates": [7.6280021, 46.7536016]}, "attributes": {"id": 2, "name": "new"}}),
+    )
+    .unwrap();
+    let r = s.run("pg.saveEdits", &json!({"layer": "Z"})).unwrap();
+    assert_eq!(r["inserted"].as_u64(), Some(1), "{r}");
+    let row = db.query_one(format!("SELECT ST_X(geom), ST_Y(geom), ST_SRID(geom) FROM public.{table} WHERE id = 2").as_str(), &[]).unwrap();
+    let (x, y, srid): (f64, f64, i32) = (row.get(0), row.get(1), row.get(2));
+    assert_eq!(srid, 0, "the column's rows keep saying none");
+    let want = rustgis_data::raster::Crs::LonLat
+        .to(lv95)
+        .unwrap()
+        .geometry(&rustgis_data::Geometry::Point(rustgis_geom::Coord::new(7.6280021, 46.7536016)));
+    let rustgis_data::Geometry::Point(want) = want else { panic!() };
+    assert!((x - want.x).abs() < 1e-6 && (y - want.y).abs() < 1e-6, "{x} {y} vs {want:?}");
+}
+
+/// A live database for the PostGIS export tests (`RUSTGIS_TEST_POSTGIS`, a `postgresql://…`
+/// address of a database where the test may make and drop tables of its own), and the tables and
+/// views of the test, dropped however it ends.
+#[cfg(not(target_arch = "wasm32"))]
+struct ExportDb {
+    url: String,
+    db: postgres::Client,
+    tables: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExportDb {
+    /// The database, and `names` made unique to this run; `None` when no database is given.
+    fn open(names: &[&str]) -> Option<ExportDb> {
+        let url = test_postgis_url()?;
+        let db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let tables = names.iter().map(|n| format!("rustgis_{n}_{}", std::process::id())).collect();
+        let mut live = ExportDb { url, db, tables };
+        live.clean();
+        Some(live)
+    }
+
+    fn clean(&mut self) {
+        for t in &self.tables {
+            let _ = self.db.batch_execute(&format!("DROP VIEW IF EXISTS public.\"{t}_view\"; DROP TABLE IF EXISTS public.\"{t}\""));
+        }
+    }
+
+    /// A session connected to the database.
+    fn session(&self) -> Session {
+        let mut s = crate::common::new_session(Project::default());
+        s.run("pg.connect", &json!({"connection": self.url})).unwrap();
+        s
+    }
+
+    fn count(&mut self, table: &str) -> i64 {
+        self.db.query_one(format!("SELECT count(*) FROM public.\"{table}\"").as_str(), &[]).unwrap().get(0)
+    }
+
+    fn exists(&mut self, table: &str) -> bool {
+        let found: Option<String> = self.db.query_one("SELECT to_regclass($1)::text", &[&format!("public.\"{table}\"")]).unwrap().get(0);
+        found.is_some()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ExportDb {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+/// What opening a table loses is said when it is loaded for editing and when its rows are read
+/// again: the system assumed when none is given, a shift its `crs` gives that isn't applied, the rows
+/// in another system than the first, and the Z values of the rows loaded, not of those the
+/// condition leaves out (#5426).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_add_layer_says_what_opening_lost_live() {
+    use rustgis_data::loss::LossCode::{self, ApproximatedTransformation, AssumedCrs, DroppedFeature, DroppedZm};
+    let bound = r#"BOUNDCRS[SOURCECRS[PROJCRS["ED50 / UTM zone 31N",BASEGEOGCRS["ED50",DATUM["European Datum 1950",ELLIPSOID["International 1924",6378388,297]]],CONVERSION["UTM zone 31N",METHOD["Transverse Mercator"],PARAMETER["Latitude of natural origin",0],PARAMETER["Longitude of natural origin",3],PARAMETER["Scale factor at natural origin",0.9996],PARAMETER["False easting",500000],PARAMETER["False northing",0]],CS[Cartesian,2],AXIS["easting",east],AXIS["northing",north],LENGTHUNIT["metre",1],ID["EPSG",23031]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["latitude",north],AXIS["longitude",east],ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["ED50 to WGS 84 (NTv2)",METHOD["NTv2"],PARAMETERFILE["Latitude and longitude difference file","SPED2ETV2.gsb"]]]"#;
+    let shifted = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
+    let Some(mut live) = ExportDb::open(&["notes_flat", "notes_z", "notes_mixed"]) else { return };
+    let [flat, z, mixed] = [0, 1, 2].map(|i| format!("public.{}", live.tables[i]));
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {flat} (id int PRIMARY KEY, geom geometry);
+             INSERT INTO {flat} VALUES (1, ST_MakePoint(5, 6));
+             CREATE TABLE {z} (id int PRIMARY KEY, geom geometry);
+             INSERT INTO {z} VALUES (1, ST_SetSRID(ST_MakePoint(1, 2, 7), 4326)), (2, ST_SetSRID(ST_MakePoint(3, 4), 4326));
+             CREATE TABLE {mixed} (id int PRIMARY KEY, geom geometry);
+             INSERT INTO {mixed} VALUES (1, ST_SetSRID(ST_MakePoint(1, 2), 4326)), (2, ST_SetSRID(ST_MakePoint(3, 4), 3857)),
+                 (3, ST_SetSRID(ST_MakePoint(5, 6), 3857)), (4, NULL), (5, ST_GeomFromText('POINT EMPTY', 3857));"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    let near = "ST_Intersects(geom, ST_MakeEnvelope(0, 0, 9, 9, 4326))";
+    let cases: [(&str, serde_json::Value, &[LossCode]); 10] = [
+        ("None", json!({"table": flat}), &[AssumedCrs]),
+        ("Grid", json!({"table": flat, "crs": bound}), &[ApproximatedTransformation]),
+        ("Shift", json!({"table": flat, "crs": shifted}), &[ApproximatedTransformation]),
+        ("Code", json!({"table": flat, "crs": "EPSG:23031"}), &[]),
+        ("Heights", json!({"table": z}), &[DroppedZm]),
+        ("Flat row", json!({"table": z, "where": "id = 2"}), &[]),
+        ("Mixed", json!({"table": mixed}), &[DroppedFeature]),
+        ("One other", json!({"table": mixed, "where": "id < 3"}), &[DroppedFeature]),
+        ("No other", json!({"table": mixed, "where": "id = 1"}), &[]),
+        // PostGIS refuses to compare the rows in another system with the envelope.
+        ("Near", json!({"table": mixed, "where": near}), &[DroppedFeature]),
+    ];
+    for (name, mut params, lost) in cases {
+        params["name"] = json!(name);
+        for (command, params) in [("pg.addLayer", params), ("pg.discardEdits", json!({"layer": name}))] {
+            let mark = s.notice_mark();
+            s.run(command, &params).unwrap();
+            let said = s.notices_since(mark);
+            assert_eq!(said.iter().filter_map(|n| n.loss()).collect::<Vec<_>>(), lost, "{command} {name}: {said:?}");
+            if name == "Heights" {
+                assert!(said.iter().any(|n| n.text.starts_with("Heights: 1 feature had Z or M values")), "{said:?}");
+            }
+            let left_out = match name {
+                "Mixed" => Some("2 rows in one other than EPSG:4326 are left out"),
+                "One other" => Some("1 row in one other than EPSG:4326 is left out"),
+                "Near" => Some("rows in one other than EPSG:4326 are left out, and couldn't be counted"),
+                _ => None,
+            };
+            let others: Vec<_> = said.iter().filter(|n| n.text.contains("doesn't fix a coordinate system")).collect();
+            assert_eq!(others.len(), usize::from(left_out.is_some()), "{command} {name}: {said:?}");
+            assert!(left_out.is_none_or(|text| others.iter().all(|n| n.text.ends_with(&format!(": {text}")))), "{others:?}");
+            let layer = s.map().layers.iter().find(|l| l.name == name).unwrap();
+            assert_eq!(layer.dataset.zm_dropped, lost == [DroppedZm], "{command} {name}");
+        }
+    }
+    // A layer whose name is taken is said by the name it gets.
+    let mark = s.notice_mark();
+    s.run("pg.addLayer", &json!({"table": z, "name": "Heights"})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.starts_with("Heights (2): 1 feature had Z or M values")), "{said:?}");
+    assert!(!said.iter().any(|n| n.text.starts_with("Heights: ")), "{said:?}");
+    // Add From Database reads its `crs` the same way.
+    let mark = s.notice_mark();
+    s.run("layer.addDatabase", &json!({"database": live.url, "layer": flat, "crs": shifted})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.loss() == Some(ApproximatedTransformation)), "{said:?}");
+}
+
+/// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
+#[cfg(not(target_arch = "wasm32"))]
+fn squares(s: &mut Session, name: &str, field: &str, rows: &[&str]) {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let fields = vec![
+        Field::new(field, FieldType::Text),
+        Field::new("n", FieldType::Integer),
+        Field::new("x", FieldType::Double),
+        Field::new("born", FieldType::Date),
+        Field::new("seen", FieldType::DateTime),
+    ];
+    let mut ds = Dataset::new(name, GeometryType::Polygon, fields);
+    for (i, text) in rows.iter().enumerate() {
+        let at = i as f64;
+        let c = |x: f64, y: f64| rustgis_geom::Coord::new(at + x, y);
+        let square = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 1.0), c(0.0, 0.0)]]]);
+        let attrs = vec![
+            Value::Text((*text).into()),
+            Value::Int(i as i64 * 10),
+            Value::Float(i as f64 + 0.5),
+            rustgis_data::date::Date::parse("2020-01-05").map_or(Value::Null, Value::Date),
+            rustgis_data::date::DateTime::parse("2026-03-05T14:30:00Z").map_or(Value::Null, Value::DateTime),
+        ];
+        ds.push(Some(square), attrs);
+    }
+    s.map_mut().add_dataset(ds);
+}
+
+/// A layer exported to a new table reads back with the same rows, values and geometries.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_export_layer_round_trips_live() {
+    let Some(mut live) = ExportDb::open(&["export_round"]) else { return };
+    let table = live.tables[0].clone();
+    let mut s = live.session();
+    squares(&mut s, "Squares", "name", &["a", "b", "c"]);
+    let mark = s.notice_mark();
+    let r = s.run("pg.exportLayer", &json!({"layer": "Squares", "table": table})).unwrap();
+    // Names PostgreSQL takes as they are are not changed, and nothing says so.
+    assert_eq!(r["renamed"], json!([]), "{r}");
+    let changed = s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedFieldName)).count();
+    assert_eq!(changed, 0, "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+    assert_eq!((r["features"].as_u64(), r["replaced"].as_bool()), (Some(3), Some(false)), "{r}");
+    let indexed: i64 = live
+        .db
+        .query_one("SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = $1 AND indexdef LIKE '%gist%'", &[&table])
+        .unwrap()
+        .get(0);
+    assert_eq!(indexed, 1);
+    let back = s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "Back"})).unwrap();
+    let back = s.map().layer(back["layers"][0].as_u64().unwrap() as u32).unwrap();
+    let was = s.map().layers.iter().find(|l| l.name == "Squares").unwrap();
+    assert_eq!(back.dataset.features.len(), 3);
+    for (i, field) in was.dataset.fields.iter().enumerate() {
+        let at = back.dataset.fields.iter().position(|f| f.name == field.name).unwrap_or_else(|| panic!("{} comes back", field.name));
+        assert_eq!(back.dataset.fields[at].ty, field.ty, "{}", field.name);
+        for (row, (a, b)) in was.dataset.features.rows().zip(back.dataset.features.rows()).enumerate() {
+            assert_eq!(a.value(i), b.value(at), "{} of row {row}", field.name);
+        }
+    }
+    for (a, b) in was.dataset.features.rows().zip(back.dataset.features.rows()) {
+        assert_eq!(a.geometry(), b.geometry());
+    }
+}
+
+/// A name already taken is refused with the table unchanged; `replace` replaces a table that
+/// holds a geometry column, and nothing else: not one without, nor one a view uses.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_export_layer_refuses_a_taken_name_and_replaces_live() {
+    let Some(mut live) = ExportDb::open(&["export_taken", "export_plain"]) else { return };
+    let (table, plain) = (live.tables[0].clone(), live.tables[1].clone());
+    let mut s = live.session();
+    squares(&mut s, "Squares", "name", &["a", "b", "c"]);
+    s.run("pg.exportLayer", &json!({"layer": "Squares", "table": table})).unwrap();
+    squares(&mut s, "Fewer", "name", &["only"]);
+    let e = s.run("pg.exportLayer", &json!({"layer": "Fewer", "table": table})).unwrap_err();
+    assert!(e.contains("already exists, so nothing was exported"), "{e}");
+    assert_eq!(live.count(&table), 3);
+    // A table with no geometry column isn't replaced, even when asked.
+    live.db.batch_execute(&format!("CREATE TABLE public.\"{plain}\" (a int)")).unwrap();
+    let e = s.run("pg.exportLayer", &json!({"layer": "Fewer", "table": plain, "replace": true})).unwrap_err();
+    assert!(e.contains("holds no geometry column, so it isn't replaced"), "{e}");
+    assert!(live.exists(&plain));
+    // A view that uses the table stops the drop, and the table stays.
+    live.db.batch_execute(&format!("CREATE VIEW public.\"{table}_view\" AS SELECT * FROM public.\"{table}\"")).unwrap();
+    assert!(s.run("pg.exportLayer", &json!({"layer": "Fewer", "table": table, "replace": true})).is_err());
+    assert_eq!(live.count(&table), 3);
+    live.db.batch_execute(&format!("DROP VIEW public.\"{table}_view\"")).unwrap();
+    let r = s.run("pg.exportLayer", &json!({"layer": "Fewer", "table": table, "replace": true})).unwrap();
+    assert_eq!((r["features"].as_u64(), r["replaced"].as_bool()), (Some(1), Some(true)), "{r}");
+    assert_eq!(live.count(&table), 1);
+}
+
+/// A field name PostgreSQL can't take as it is, `Order`, is made `order_`, and the notice says so.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_export_layer_renames_fields_live() {
+    let Some(mut live) = ExportDb::open(&["export_names"]) else { return };
+    let table = live.tables[0].clone();
+    let mut s = live.session();
+    squares(&mut s, "Squares", "Order", &["a"]);
+    let mark = s.notice_mark();
+    let r = s.run("pg.exportLayer", &json!({"layer": "Squares", "table": table})).unwrap();
+    assert_eq!(r["renamed"], json!([{"from": "Order", "to": "order_"}]), "{r}");
+    let want = format!("Squares: 1 field name was changed to fit PostgreSQL in public.{table}: Order to order_");
+    let said = s.notices_since(mark).iter().any(|n| n.text == want && n.loss() == Some(rustgis_data::loss::LossCode::ChangedFieldName));
+    assert!(said, "{:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+    let columns: Vec<String> = live
+        .db
+        .query("SELECT column_name::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1", &[&table])
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(columns.iter().any(|c| c == "order_") && !columns.iter().any(|c| c == "Order"), "{columns:?}");
+}
+
+/// A value the server refuses halfway through the rows creates nothing, and replaces nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_export_layer_failing_halfway_creates_nothing_live() {
+    let Some(mut live) = ExportDb::open(&["export_halfway", "export_kept"]) else { return };
+    let (table, kept) = (live.tables[0].clone(), live.tables[1].clone());
+    let mut s = live.session();
+    // PostgreSQL text can't hold a NUL character.
+    squares(&mut s, "Bad", "name", &["a", "b", "c\u{0}d", "e", "f"]);
+    assert!(s.run("pg.exportLayer", &json!({"layer": "Bad", "table": table})).is_err());
+    assert!(!live.exists(&table));
+    squares(&mut s, "Good", "name", &["a", "b"]);
+    s.run("pg.exportLayer", &json!({"layer": "Good", "table": kept})).unwrap();
+    assert!(s.run("pg.exportLayer", &json!({"layer": "Bad", "table": kept, "replace": true})).is_err());
+    assert_eq!(live.count(&kept), 2, "the table that was there stays");
+}
+
+/// An export cancelled at each of its checks in turn creates nothing, whether it stops before the
+/// transaction or after the table was made and its rows went in (the rollback): the export
+/// `long_commands` leaves out of its cancellation sweep for want of a database.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_export_layer_cancelled_at_each_check_creates_nothing_live() {
+    use rustgis_engine::analysis::control::Control;
+    let Some(mut live) = ExportDb::open(&["export_cancel"]) else { return };
+    let table = live.tables[0].clone();
+    let mut s = live.session();
+    squares(&mut s, "Squares", "name", &["a", "b", "c"]);
+    let params = json!({"layer": "Squares", "table": table});
+    let start = |s: &mut rustgis_engine::Session| rustgis_engine::cmd::exports::export_start(s, "pg.exportLayer", &params).unwrap();
+    // An uncancelled run counts the checks. The last of them comes after CREATE TABLE and the
+    // rows, so cancelling there is what rolls the transaction back.
+    let counting = Control::cancelled_at_look(u64::MAX);
+    start(&mut s).run(&counting).unwrap();
+    let checks = counting.looked();
+    assert!(checks >= 2, "the export looks for Cancel before the transaction and while it writes: {checks}");
+    live.db.batch_execute(&format!("DROP TABLE public.\"{table}\"")).unwrap();
+    for n in 1..=checks {
+        let control = Control::cancelled_at_look(n);
+        let e = start(&mut s).run(&control).err().unwrap_or_else(|| panic!("cancelled at check {n} of {checks}: it finished"));
+        assert!(e.contains("was cancelled"), "check {n}: {e}");
+        assert!(!live.exists(&table), "a table is left after Cancel at check {n} of {checks}");
+    }
+    // Nothing was left in the way: the same export runs through.
+    assert!(start(&mut s).run(&Control::new()).is_ok());
+    assert_eq!(live.count(&table), 3);
+}
+
+/// Definition-query filtering on `pg.exportLayer` exports only kept rows without cloning the
+/// dataset, and replacing a table that was loaded into the session after `export_start` and before
+/// the worker runs `DROP TABLE` is refused, leaving the existing table intact.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_export_layer_filters_and_guards_mid_flight_loads_live() {
+    use rustgis_engine::analysis::control::Control;
+    let Some(mut live) = ExportDb::open(&["export_filtered_live"]) else { return };
+    let table = live.tables[0].clone();
+    let mut s = live.session();
+    squares(&mut s, "Squares", "name", &["a", "b", "c"]);
+    s.run("layer.definitionQuery", &json!({"layer": "Squares", "where": "n >= 10"})).unwrap();
+    let r = s.run("pg.exportLayer", &json!({"layer": "Squares", "table": table})).unwrap();
+    assert_eq!(r["features"].as_u64(), Some(2), "{r}");
+    assert_eq!(live.count(&table), 2);
+
+    // Prepare a background `replace: true` export while no layer reads the table yet, then load
+    // the target table into the session before running the worker: the worker re-checks active
+    // readers right before `DROP TABLE` and leaves the table untouched.
+    squares(&mut s, "Replacement", "name", &["only"]);
+    let job = rustgis_engine::cmd::exports::export_start(
+        &mut s,
+        "pg.exportLayer",
+        &json!({"layer": "Replacement", "table": table, "replace": true}),
+    )
+    .unwrap();
+    s.run("pg.addLayer", &json!({"table": format!("public.{table}"), "name": "LoadedMidFlight"})).unwrap();
+    let Err(err) = job.run(&Control::new()) else {
+        panic!("expected concurrently loaded table to refuse replace");
+    };
+    assert!(err.contains("LoadedMidFlight") && err.contains(&table), "{err}");
+    assert_eq!(live.count(&table), 2, "concurrently loaded table must remain untouched");
+}

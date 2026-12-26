@@ -1,0 +1,28 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "RustGIS mobile shell"
+    },
+    {
+      "name": "RustGisAbility_desc",
+      "value": "The RustGIS map workspace"
+    },
+    {
+      "name": "RustGIS",
+      "value": "RustGIS"
+    },
+    {
+      "name": "location_reason",
+      "value": "To show where you are on the map and to let you mark positions"
+    },
+    {
+      "name": "location_background_reason",
+      "value": "To keep recording your track while RustGIS is in the background"
+    },
+    {
+      "name": "camera_reason",
+      "value": "To take photos that you add to your map"
+    }
+  ]
+}

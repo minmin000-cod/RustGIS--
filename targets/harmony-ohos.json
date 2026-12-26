@@ -1,0 +1,26 @@
+{
+  "llvm-target": "aarch64-unknown-linux-ohos",
+  "arch": "aarch64",
+  "target-pointer-width": 64,
+  "target-endian": "little",
+  "target-family": ["unix"],
+  "os": "linux",
+  "env": "ohos",
+  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+  "linker-flavor": "gnu-cc",
+  "dynamic-linking": true,
+  "has-rpath": true,
+  "position-independent-executables": true,
+  "relro-level": "full",
+  "tls-model": "emulated",
+  "frame-pointer": "non-leaf",
+  "default-uwtable": true,
+  "crt-static-respected": true,
+  "crt-objects-fallback": "false",
+  "max-atomic-width": 128,
+  "panic-strategy": "unwind",
+  "stack-probes": { "kind": "inline" },
+  "metadata": {
+    "description": "aarch64 OpenHarmony/HarmonyOS (snapshot of rustc's builtin aarch64-unknown-linux-ohos, verified against rustc -Z unstable-options --print target-spec-json; build-hap.sh uses the builtin target so the prebuilt std can be linked)"
+  }
+}
